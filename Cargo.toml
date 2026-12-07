@@ -15,8 +15,10 @@ default = []
 # GoX 的帧数据模型（GpuFrame/Prim/Quad/Tex）。启用 cpu feature 使 capi 的 Backend
 # enum 非空（无 feature 时 match 不完备编译失败）；不启用 gpu，故不拉 wgpu。
 gx_gpu = { path = "../gox-backend/gpu", default-features = false, features = ["cpu"] }
-# CPUI 的纯渲染层（crates.io，形态 A：直接依赖，不 fork）。
-cpui-render = "0.1.4"
+# CPUI 的纯渲染层（形态 A：跟随上游、不 fork）。
+# 用 dev 分支而非 crates.io 0.1.4：0.1.4 缺渐变/描边圆角/原生文本等 API，
+# 无法做到与 CPUI 表现一致；dev 分支含完整 fill_gradient/stroke_rounded/text。
+cpui-render = { git = "https://github.com/DEEIX-AI/cpui.git", branch = "dev" }
 
 [profile.release]
 opt-level = 2

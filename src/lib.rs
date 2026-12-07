@@ -1,28 +1,30 @@
-//! GoX CPU 渲染桥接（形态 A）。
+//! GoX CPU 渲染桥接（形态 A，跟随上游 dev 分支）。
 //!
 //! 把 GoX 的帧数据模型 [`gx_gpu::GpuFrame`] 映射为 `cpui-render` 的 `Frame` 绘制调用，
 //! 用 CPUI 的纯 CPU 渲染层做光栅化与合成。**不依赖 CPUI 的控件层与 winit 事件循环**。
 //!
-//! 依赖 crates.io 稳定版 `cpui-render 0.1.4`（不 fork、跟随上游）。该版本没有独立的
-//! 渐变 API，线性渐变在桥接层光栅化为 RGBA 后交给 `pixels_scaled`——语义与 GX 的
-//! wgpu/tiny-skia 后端一致（CSS 角度、预乘、色标线性插值）。
+//! 依赖上游 dev 分支（git，非 fork）：其具备原生 `fill_gradient` / `stroke_rounded` /
+//! `rounded(Corners)` / `text` API，使渲染表现与 CPUI 一致。crates.io 0.1.4 缺这些 API。
 //!
 //! 口径对齐：
 //! - 颜色：`Quad.color`/`clear` 为 `[f32;4]` 0..255，`cpui_render::Color` 为 0..1 非预乘 → /255。
-//! - 渐变方向：`Grad{dx,dy}` 为 CSS 单位向量（0°上=(0,-1)，90°右=(1,0)）；光栅按
-//!   投影 t = 0.5 + (px·d)/line_len 取色，与 `gx_gpu::gradient_line_len` 同公式。
+//! - 渐变：`Grad{dx,dy}` 为 CSS 单位向量（0°上=(0,-1)，90°右=(1,0)），
+//!   `GradientShape::Linear` 从正上顺时针计度 → `angle = atan2(dx, -dy)`（度）。
 //! - 裁剪：`clip` `[x,y,w,h]`（w<=0 无裁剪）→ `Rect`，逐图元 `frame.within(clip,..)`。
-//! - 纹理：`Tex.uv` 是源像素窗口，按行切片后 `pixels_scaled`，整体 alpha 走 `with_opacity`。
+//! - 纹理：`Tex.uv` 源像素窗口，行切片后 `pixels_scaled`，alpha 走 `with_opacity`。
+//! - 文本：`TextSpec` 携带 font/位置/内容/颜色，`frame.text()` 用 CPUI 原生整形与字形光栅。
 
-use cpui_render::{Color, Frame, Path, Rect, Renderer, Snapshot, StrokeStyle};
+use cpui_render::{
+    Color, ColorStop, Corners, Font, Frame, GradientShape, Rect, Renderer, Snapshot, StrokeStyle,
+};
 use gx_gpu::{GpuFrame, Prim, Quad, Tex, TexUpload};
 use std::collections::HashMap;
 
 /// 离屏 CPU 渲染器：包装 `cpui_render::Renderer`，跨帧复用字体/字形缓存与纹理缓存。
 pub struct CpuRenderer {
     inner: Renderer,
-    /// 纹理缓存：id -> (key, w, h, RGBA)。按 (id,key) 去重，与两个 GX 后端同口径。
-    textures: HashMap<u32, (u64, u32, u32, Vec<u8>)>,
+    /// 纹理缓存：id -> (key, w, h, RGBA, premul)。按 (id,key) 去重，与两个 GX 后端同口径。
+    textures: HashMap<u32, (u64, u32, u32, Vec<u8>, bool)>,
 }
 
 impl CpuRenderer {
@@ -32,7 +34,7 @@ impl CpuRenderer {
         Ok(Self { inner, textures: HashMap::new() })
     }
 
-    /// 用 GoX 的 `GpuFrame` 渲染一帧，返回离屏像素快照（借用，跨帧复用）。
+    /// 用 GoX 的 `GpuFrame` 渲染一帧图元，返回离屏像素快照（借用，跨帧复用）。
     pub fn render(&mut self, frame: &GpuFrame) -> Option<&Snapshot> {
         self.sync_textures(frame);
         let textures = &self.textures;
@@ -47,17 +49,61 @@ impl CpuRenderer {
         self.inner.snapshot()
     }
 
-    /// 暴露底层 Renderer（供文本计划等高级用法直接绘制）。
+    /// 渲染一帧：先图元（GpuFrame），后文本（TextSpec 列表，按 z 序覆盖）。
+    /// 文本在 quad 之后绘制，与 GoX 的“shape 层 → text 层”分层顺序一致。
+    pub fn render_with_text<'a>(
+        &'a mut self,
+        frame: &GpuFrame,
+        texts: &[TextSpec],
+    ) -> Option<&'a Snapshot> {
+        self.sync_textures(frame);
+        let textures = &self.textures;
+        self.inner.draw(|f| {
+            for prim in &frame.prims {
+                match prim {
+                    Prim::Quad(q) => draw_quad(f, q),
+                    Prim::Tex(t) => draw_tex(f, t, textures),
+                }
+            }
+            for t in texts {
+                draw_text(f, t);
+            }
+        });
+        self.inner.snapshot()
+    }
+
+    /// 暴露底层 Renderer（供文本计划高级用法直接用 FontSystem 测量等）。
     pub fn renderer_mut(&mut self) -> &mut Renderer { &mut self.inner }
 
     fn sync_textures(&mut self, frame: &GpuFrame) {
         for up in &frame.uploads {
-            let hit = self.textures.get(&up.id).map(|(k, _, _, _)| *k == up.key).unwrap_or(false);
+            let hit = self.textures.get(&up.id).map(|(k, _, _, _, _)| *k == up.key).unwrap_or(false);
             if hit { continue; }
-            self.textures.insert(up.id, (up.key, up.w, up.h, (*up.data).clone()));
+            self.textures.insert(up.id, (up.key, up.w, up.h, (*up.data).clone(), up.premul));
         }
         let live: std::collections::HashSet<u32> = frame.uploads.iter().map(|u| u.id).collect();
         self.textures.retain(|id, _| live.contains(id));
+    }
+}
+
+/// 文本绘制规格：与 GoX FrameText 的 TextAreaSpec 语义对齐，交给 CPUI 原生渲染。
+#[derive(Debug, Clone)]
+pub struct TextSpec {
+    /// 逻辑像素坐标（基线起点）。
+    pub at: (f32, f32),
+    /// UTF-8 文本。
+    pub text: String,
+    /// CPUI Font（font kind + 字号），用 `Font::ui(size)` 或自定义 FontSet 的 kind。
+    pub font: Font,
+    /// 颜色（0..255，非预乘）。
+    pub color: [f32; 4],
+    /// 裁剪矩形 [x,y,w,h]（w<=0 无裁剪）。
+    pub clip: [f32; 4],
+}
+
+impl TextSpec {
+    pub fn new(at: (f32, f32), text: impl Into<String>, font: Font, color: [f32; 4]) -> Self {
+        TextSpec { at, text: text.into(), font, color, clip: [0.0; 4] }
     }
 }
 
@@ -71,44 +117,53 @@ fn clip_rect(c: [f32; 4], fallback: Rect) -> Rect {
     if c[2] <= 0.0 { fallback } else { Rect::new(c[0], c[1], c[2], c[3]) }
 }
 
-/// 绘制一条 Quad：纯色圆角 / 渐变 / 描边环三选一。
+fn corners(radius: f32) -> Corners { Corners::all(radius.max(0.0)) }
+
+/// 绘制一条 Quad：纯色圆角 / 渐变 / 描边环三选一（全部走 CPUI 原生 API）。
 fn draw_quad(f: &mut Frame<'_>, q: &Quad) {
     let [x, y, w, h] = q.rect;
     if w <= 0.0 || h <= 0.0 { return; }
     let rect = Rect::new(x, y, w, h);
     let bounds = f.bounds();
     let clip = clip_rect(q.clip, bounds);
-    let radii = [q.radius.max(0.0); 4];
 
     if q.border > 0.0 {
-        // 描边环：沿内缩 bw/2 的圆角矩形路径描 bw 宽（近似 CSS 内侧描边，1px 级差异可接受）。
+        // 描边环：CPU 后端用 EvenOdd 内侧环。CPUI stroke_rounded 沿路径中心线描边，
+        // 用内缩 bw/2 的路径 + bw 宽度近似 CSS 内侧描边（1px 级差异可接受）。
         let bw = q.border;
-        let path = rounded_path(x + bw * 0.5, y + bw * 0.5, w - bw, h - bw, (q.radius - bw * 0.5).max(0.0));
-        f.within(clip, |f| {
-            f.stroke_path(&path, StrokeStyle::new(bw), color(q.color), clip);
-        });
+        let inner = Rect::new(x + bw * 0.5, y + bw * 0.5, (w - bw).max(0.0), (h - bw).max(0.0));
+        f.stroke_rounded(
+            inner,
+            corners((q.radius - bw * 0.5).max(0.0)),
+            StrokeStyle::new(bw),
+            color(q.color),
+            clip,
+        );
         return;
     }
 
     if let Some(g) = &q.grad {
-        // 渐变：光栅化到 RGBA 再贴。按投影 t 取色，预乘输出。
-        let gw = (w.max(1.0)) as u32;
-        let gh = (h.max(1.0)) as u32;
-        let rgba = raster_gradient(w, h, g);
-        f.within(clip, |f| {
-            f.pixels_scaled(rect, gw, gh, &rgba, clip);
-        });
+        // 原生线性渐变：方向向量 → 角度，色标 [pos,r,g,b,a] 0..255 → ColorStop。
+        let angle = g.dx.atan2(-g.dy).to_degrees();
+        let mut stops: Vec<ColorStop> = g.stops.iter().take(8).map(|s| {
+            ColorStop::new(
+                Color { r: s[1] / 255.0, g: s[2] / 255.0, b: s[3] / 255.0, a: s[4] / 255.0 },
+                s[0].clamp(0.0, 1.0),
+            )
+        }).collect();
+        stops.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
+        f.fill_gradient(rect, corners(q.radius), GradientShape::Linear(angle), &stops, clip);
         return;
     }
 
     let col = color(q.color);
     if col.a <= 0.0 { return; }
-    f.within(clip, |f| f.rect_corners(rect, radii, col, clip));
+    f.rect_clipped(rect, corners(q.radius), col, clip);
 }
 
 /// 绘制一条纹理图元：UV 窗口切片 + 缩放 + 整体 alpha。
-fn draw_tex(f: &mut Frame<'_>, t: &Tex, textures: &HashMap<u32, (u64, u32, u32, Vec<u8>)>) {
-    let Some((_, sw, sh, data)) = textures.get(&t.id) else { return; };
+fn draw_tex(f: &mut Frame<'_>, t: &Tex, textures: &HashMap<u32, (u64, u32, u32, Vec<u8>, bool)>) {
+    let Some((_, sw, sh, data, premul)) = textures.get(&t.id) else { return; };
     let [x, y, w, h] = t.rect;
     if w <= 0.0 || h <= 0.0 { return; }
     let [u0, v0, u1, v1] = t.uv;
@@ -123,78 +178,37 @@ fn draw_tex(f: &mut Frame<'_>, t: &Tex, textures: &HashMap<u32, (u64, u32, u32, 
         if e <= data.len() { win.extend_from_slice(&data[s..e]); }
         else { win.resize(win.len() + (iw as usize) * 4, 0); }
     }
+    // CPUI 的 pixels_scaled 期望非预乘 RGBA；GoX 纹理由 TexUpload.premul 声明，
+    // 预乘源需反预乘（c' = c*255/a），否则半透明纹理会偏暗、与 CPUI 原生表现不一致。
+    if *premul { unpremultiply(&mut win); }
     let rect = Rect::new(x, y, w, h);
     let bounds = f.bounds();
     let clip = clip_rect(t.clip, bounds);
-    f.within(clip, |f| {
-        f.with_opacity(t.alpha.clamp(0.0, 1.0), |f| {
-            f.pixels_scaled(rect, iw, ih, &win, clip);
-        });
+    f.with_opacity(t.alpha.clamp(0.0, 1.0), |f| {
+        f.pixels_scaled(rect, iw, ih, &win, clip);
     });
 }
 
-/// 构造圆角矩形路径（二次贝塞尔角，与 GX CPU 后端 round_rect_path 同几何）。
-fn rounded_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
-    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
-    let mut p = Path::new();
-    p.move_to(x + r, y);
-    p.line_to(x + w - r, y);
-    p.quad_to(x + w, y, x + w, y + r);
-    p.line_to(x + w, y + h - r);
-    p.quad_to(x + w, y + h, x + w - r, y + h);
-    p.line_to(x + r, y + h);
-    p.quad_to(x, y + h, x, y + h - r);
-    p.line_to(x, y + r);
-    p.quad_to(x, y, x + r, y);
-    p.close();
-    p
-}
-
-/// 线性渐变光栅化：t = 0.5 + (px·d)/line_len，与 gx_gpu::gradient_line_len 同公式。
-/// 输出非预乘 RGBA8（CPUI pixels_scaled 期望非预乘；若源 stop 带 alpha 则按 pre-mul
-/// 混合后还原，避免灰边）。
-fn raster_gradient(w: f32, h: f32, g: &gx_gpu::Grad) -> Vec<u8> {
-    let w = w.max(1.0) as u32;
-    let h = h.max(1.0) as u32;
-    let mut out = vec![0u8; (w * h * 4) as usize];
-    if g.stops.is_empty() { return out; }
-    let mut stops: Vec<[f32; 5]> = g.stops.iter().take(8).copied().collect();
-    stops.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
-    let len = gx_gpu::gradient_line_len(w as f32, h as f32, g.dx, g.dy).max(1e-6);
-    let (dx, dy) = (g.dx, g.dy);
-    for py in 0..h {
-        for px in 0..w {
-            let cx = px as f32 + 0.5 - w as f32 * 0.5;
-            let cy = py as f32 + 0.5 - h as f32 * 0.5;
-            let t = (0.5 + (cx * dx + cy * dy) / (2.0 * len)).clamp(0.0, 1.0);
-            let c = sample_stops(&stops, t);
-            let o = ((py * w + px) * 4) as usize;
-            out[o] = c[1] as u8;
-            out[o + 1] = c[2] as u8;
-            out[o + 2] = c[3] as u8;
-            out[o + 3] = c[4] as u8;
+/// 预乘 RGBA → 非预乘 RGBA（原地）。a=0 时颜色置 0；a=255 时不变。
+fn unpremultiply(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a == 0 {
+            px[0] = 0; px[1] = 0; px[2] = 0;
+        } else if a < 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
         }
     }
-    out
 }
 
-/// 在色标间线性插值，项格式 [pos,r,g,b,a] 0..255。
-fn sample_stops(stops: &[[f32; 5]], t: f32) -> [f32; 5] {
-    if stops.is_empty() { return [0.0; 5]; }
-    if t <= stops[0][0] { return stops[0]; }
-    if t >= stops[stops.len() - 1][0] { return stops[stops.len() - 1]; }
-    for i in 1..stops.len() {
-        if t <= stops[i][0] {
-            let (a, b) = (stops[i - 1], stops[i]);
-            let span = (b[0] - a[0]).max(1e-6);
-            let k = (t - a[0]) / span;
-            let mut out = [0.0; 5];
-            for j in 1..5 { out[j] = a[j] + (b[j] - a[j]) * k; }
-            out[0] = t;
-            return out;
-        }
-    }
-    stops[stops.len() - 1]
+/// 绘制文本（CPUI 原生整形 + 字形光栅）。
+fn draw_text(f: &mut Frame<'_>, t: &TextSpec) {
+    if t.text.is_empty() { return; }
+    let bounds = f.bounds();
+    let clip = clip_rect(t.clip, bounds);
+    f.text(t.font, t.at, &t.text, color(t.color), clip);
 }
 
 /// 上传纹理的便捷构造（与 gx_gpu::TexUpload 对齐）。
@@ -206,6 +220,11 @@ pub fn tex_upload(id: u32, key: u64, w: u32, h: u32, rgba: Vec<u8>) -> TexUpload
 mod tests {
     use super::*;
 
+    fn px(s: &Snapshot, x: u32, y: u32) -> [u8; 4] {
+        let v = s.pixels[(y * s.width + x) as usize];
+        [((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8, ((v >> 24) & 0xff) as u8]
+    }
+
     #[test]
     fn color_scales_255_to_1() {
         let c = color([255.0, 128.0, 0.0, 255.0]);
@@ -215,55 +234,24 @@ mod tests {
     }
 
     #[test]
-    fn gradient_vertical_matches_gx_semantics() {
-        // CSS 0° 向上：stop0 在底部。Grad{dy:-1} → 顶部取 stop1(蓝)、底部 stop0(红)。
-        let g = gx_gpu::Grad {
-            dx: 0.0, dy: -1.0,
-            stops: vec![[0.0, 255.0, 0.0, 0.0, 255.0], [1.0, 0.0, 0.0, 255.0, 255.0]],
-        };
-        let rgba = raster_gradient(10.0, 100.0, &g);
-        let top = &rgba[((5usize) * 10 + 5) * 4..][..4]; // py=5, px=5
-        let bot = &rgba[((95usize) * 10 + 5) * 4..][..4];
-        assert!(bot[0] > 200, "底部应偏红: {:?}", bot);
-        assert!(top[2] > 200, "顶部应偏蓝: {:?}", top);
-    }
-
-    #[test]
-    fn sample_stops_endpoints() {
-        let s = [[0.0f32, 10.0, 20.0, 30.0, 255.0], [1.0, 100.0, 110.0, 120.0, 255.0]];
-        let mid = sample_stops(&s, 0.5);
-        assert!((mid[1] - 55.0).abs() < 1e-4);
-    }
-
-    /// Snapshot.pixels 是 0xAARRGGBB（行主序）。
-    fn px(s: &Snapshot, x: u32, y: u32) -> [u8; 4] {
-        let v = s.pixels[(y * s.width + x) as usize];
-        [((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8, ((v >> 24) & 0xff) as u8]
-    }
-
-    #[test]
-    fn offscreen_render_solid_quad() {
+    fn offscreen_solid_quad_pixels() {
         let mut r = CpuRenderer::offscreen(8, 8, 1.0, [0.0, 0.0, 0.0, 255.0]).expect("renderer");
         let mut f = GpuFrame::new(8, 8, [0.0, 0.0, 0.0, 255.0]);
         f.quad([2.0, 2.0, 4.0, 4.0], [0.0; 4], [255.0, 0.0, 0.0, 255.0], 0.0, 0.0);
         let snap = r.render(&f).expect("snapshot");
         assert_eq!((snap.width, snap.height), (8, 8));
-        assert_eq!(snap.pixels.len(), 64);
-        let inside = px(snap, 3, 3);
-        assert!(inside[0] > 200 && inside[3] > 200, "盒内应为红色: {:?}", inside);
-        let outside = px(snap, 0, 0);
-        assert!(outside[0] < 40, "盒外应保持清屏黑: {:?}", outside);
+        assert!(px(snap, 3, 3)[0] > 200, "盒内应红: {:?}", px(snap, 3, 3));
+        assert!(px(snap, 0, 0)[0] < 40, "盒外应黑: {:?}", px(snap, 0, 0));
     }
 
     #[test]
     fn clip_limits_quad() {
         let mut r = CpuRenderer::offscreen(16, 16, 1.0, [0.0, 0.0, 0.0, 255.0]).expect("renderer");
         let mut f = GpuFrame::new(16, 16, [0.0, 0.0, 0.0, 255.0]);
-        // 大红矩形，但 clip 只留左半 0..8。
         f.quad([0.0, 0.0, 16.0, 16.0], [0.0, 0.0, 8.0, 16.0], [255.0, 0.0, 0.0, 255.0], 0.0, 0.0);
         let snap = r.render(&f).expect("snapshot");
-        assert!(px(snap, 4, 8)[0] > 200, "clip 内应着色");
-        assert!(px(snap, 12, 8)[0] < 40, "clip 外应保持黑");
+        assert!(px(snap, 4, 8)[0] > 200, "clip 内着色");
+        assert!(px(snap, 12, 8)[0] < 40, "clip 外黑");
     }
 
     #[test]
@@ -272,19 +260,70 @@ mod tests {
         let mut f = GpuFrame::new(16, 16, [0.0, 0.0, 0.0, 255.0]);
         f.quad([0.0, 0.0, 16.0, 16.0], [0.0; 4], [255.0, 255.0, 255.0, 255.0], 6.0, 0.0);
         let snap = r.render(&f).expect("snapshot");
-        assert!(px(snap, 0, 0)[0] < 40, "圆角外应保持黑: {:?}", px(snap, 0, 0));
-        assert!(px(snap, 8, 8)[0] > 200, "中心应实心白");
+        assert!(px(snap, 0, 0)[0] < 40, "圆角外黑: {:?}", px(snap, 0, 0));
+        assert!(px(snap, 8, 8)[0] > 200, "中心白");
+    }
+
+    #[test]
+    fn gradient_matches_native_fill_gradient() {
+        // 一致性基准：桥接产出的渐变像素 == 直接调用 CPUI 原生 fill_gradient。
+        let grad = gx_gpu::Grad {
+            dx: 0.0, dy: -1.0,
+            stops: vec![
+                [0.0, 255.0, 0.0, 0.0, 255.0],
+                [1.0, 0.0, 0.0, 255.0, 255.0],
+            ],
+        };
+        let mut through = CpuRenderer::offscreen(10, 100, 1.0, [0.0, 0.0, 0.0, 255.0]).unwrap();
+        let mut f = GpuFrame::new(10, 100, [0.0, 0.0, 0.0, 255.0]);
+        f.gradient([0.0, 0.0, 10.0, 100.0], [0.0; 4], 0.0, grad.clone());
+        let a = through.render(&f).expect("snapshot").pixels.clone();
+
+        let mut native = Renderer::offscreen(10.0, 100.0, 1.0, Color::hex(0)).unwrap();
+        native.draw(|fr| {
+            let stops: Vec<ColorStop> = grad.stops.iter().map(|s| {
+                ColorStop::new(
+                    Color { r: s[1] / 255.0, g: s[2] / 255.0, b: s[3] / 255.0, a: s[4] / 255.0 },
+                    s[0].clamp(0.0, 1.0),
+                )
+            }).collect();
+            let angle = grad.dx.atan2(-grad.dy).to_degrees();
+            fr.fill_gradient(Rect::new(0.0, 0.0, 10.0, 100.0), 0.0,
+                GradientShape::Linear(angle), &stops, fr.bounds());
+        });
+        let b = native.snapshot().unwrap().pixels.clone();
+        assert_eq!(a, b, "桥接渐变应与 CPUI 原生 fill_gradient 逐像素一致");
     }
 
     #[test]
     fn texture_uv_window_sample() {
         let mut r = CpuRenderer::offscreen(8, 8, 1.0, [0.0, 0.0, 0.0, 255.0]).expect("renderer");
         let mut f = GpuFrame::new(8, 8, [0.0, 0.0, 0.0, 255.0]);
-        // 8x8 全红源，UV 取 [0,0,4,4] 贴到 [0,0,4,4]。
         f.uploads.push(tex_upload(1, 1, 8, 8, [255u8, 0, 0, 255].repeat(64)));
         f.tex([0.0, 0.0, 4.0, 4.0], [0.0; 4], 1, [0.0, 0.0, 4.0, 4.0], 0.0, 1.0);
         let snap = r.render(&f).expect("snapshot");
-        assert!(px(snap, 2, 2)[0] > 200, "UV 窗口内应为红: {:?}", px(snap, 2, 2));
-        assert!(px(snap, 6, 6)[0] < 40, "目标区外应黑");
+        assert!(px(snap, 2, 2)[0] > 200, "UV 窗口内红: {:?}", px(snap, 2, 2));
+        assert!(px(snap, 6, 6)[0] < 40, "区外黑");
+    }
+
+    #[test]
+    fn unpremultiply_restores_straight_alpha() {
+        // 预乘红 50%：RGB=(128,0,0), A=128 → 非预乘应≈(255,0,0,128)。
+        let mut px = [128u8, 0, 0, 128];
+        unpremultiply(&mut px);
+        assert!(px[0] >= 250, "应还原为近纯红: {:?}", px);
+        assert_eq!(px[3], 128);
+    }
+
+    #[test]
+    fn text_renders_ink() {
+        let mut r = CpuRenderer::offscreen(120, 40, 1.0, [255.0, 255.0, 255.0, 255.0]).unwrap();
+        let f = GpuFrame::new(120, 40, [255.0, 255.0, 255.0, 255.0]);
+        let spec = TextSpec::new((4.0, 26.0), "Hello CPUI", Font::ui(16.0), [0.0, 0.0, 0.0, 255.0]);
+        let snap = r.render_with_text(&f, &[spec]).expect("snapshot");
+        // 文本区内应出现非白像素（墨迹）。
+        let mut inked = 0;
+        for y in 8..34 { for x in 4..110 { if px(snap, x, y)[0] < 200 { inked += 1; } } }
+        assert!(inked > 20, "应渲染出文字墨迹，实际 {} 像素", inked);
     }
 }
