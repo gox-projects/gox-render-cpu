@@ -15,7 +15,8 @@
 //! - 文本：`TextSpec` 携带 font/位置/内容/颜色，`frame.text()` 用 CPUI 原生整形与字形光栅。
 
 use cpui_render::{
-    Color, ColorStop, Corners, Font, Frame, GradientShape, Rect, Renderer, Snapshot, StrokeStyle,
+    Color, ColorStop, Corners, Font, FontKind, FontWeight, Frame, GradientShape, Rect, Renderer,
+    Snapshot, StrokeStyle,
 };
 use gx_gpu::{GpuFrame, Prim, Quad, Tex, TexUpload};
 use std::collections::HashMap;
@@ -95,15 +96,85 @@ pub struct TextSpec {
     pub text: String,
     /// CPUI Font（font kind + 字号），用 `Font::ui(size)` 或自定义 FontSet 的 kind。
     pub font: Font,
+    /// 字重 100..900（None 用 font 默认）。构造时经 `Font::weight()` 应用。
+    pub weight: Option<u32>,
     /// 颜色（0..255，非预乘）。
     pub color: [f32; 4],
     /// 裁剪矩形 [x,y,w,h]（w<=0 无裁剪）。
     pub clip: [f32; 4],
+    /// `at.1` 的语义：false=已是基线（默认，与 CPUI `frame.text` 原生一致）；
+    /// true=顶部坐标，绘制时按 `font` 的 CPUI ascent 下移到基线。
+    /// 仅 `from_gx_top` 置 true；`new`/`from_gx` 保持 false 以维持原生 parity 语义。
+    pub baseline_from_top: bool,
 }
 
 impl TextSpec {
     pub fn new(at: (f32, f32), text: impl Into<String>, font: Font, color: [f32; 4]) -> Self {
-        TextSpec { at, text: text.into(), font, color, clip: [0.0; 4] }
+        TextSpec { at, text: text.into(), font, weight: None, color, clip: [0.0; 4], baseline_from_top: false }
+    }
+
+    /// 从 GoX TextDraw 的通用参数构造（family 暂映射到 Ui/Mono，weight 应用到 Font）。
+    /// `at` 为基线逻辑坐标，`size` 为逻辑字号，`weight` 为 100..900。
+    pub fn from_gx(
+        at: (f32, f32),
+        text: impl Into<String>,
+        size: f32,
+        weight: Option<u32>,
+        monospaced: bool,
+        color: [f32; 4],
+        clip: [f32; 4],
+    ) -> Self {
+        let kind = if monospaced { FontKind::Mono } else { FontKind::Ui };
+        let mut font = Font::new(kind, size);
+        if let Some(w) = weight {
+            font = font.weight(FontWeight(w.clamp(100, 900) as u16));
+        }
+        TextSpec { at, text: text.into(), font, weight: None, color, clip, baseline_from_top: false }
+    }
+
+    /// 从 GoX 后端 `TextDraw` 直接构造（接入层专用）。
+    ///
+    /// GoX 布局在逻辑空间，`x/y/size/clip` 均为逻辑值；本渲染器在物理空间绘制
+    /// （offscreen scale=1，画布=w×h 物理像素），故这里统一乘 `scale` 变物理：
+    /// - 字号 `size*scale`；
+    /// - 左上角 `(x*scale, y*scale)`，其中 `y*scale` 是**顶部**；绘制时按 CPUI
+    ///   该字号的 `ascent` 下移到基线（GoX 的 `TextDraw.y` 语义是顶部）。
+    /// - clip 四元组同样乘 `scale`。
+    ///
+    /// `alpha` 以 0..1 传入，写进颜色的 alpha 通道（0..255），与 wgpu 端对
+    /// glyphon 颜色乘 alpha 的口径一致（CPUI 内部做 alpha 混合）。
+    pub fn from_gx_top(
+        x: f32,
+        y: f32,
+        text: impl Into<String>,
+        size: f32,
+        weight: Option<u32>,
+        monospaced: bool,
+        rgb: (u8, u8, u8),
+        alpha: f32,
+        clip: Option<(f32, f32, f32, f32)>,
+        scale: f32,
+    ) -> Self {
+        let kind = if monospaced { FontKind::Mono } else { FontKind::Ui };
+        let mut font = Font::new(kind, size * scale);
+        if let Some(w) = weight {
+            font = font.weight(FontWeight(w.clamp(100, 900) as u16));
+        }
+        let a = (alpha.clamp(0.0, 1.0) * 255.0).round();
+        let color = [rgb.0 as f32, rgb.1 as f32, rgb.2 as f32, a];
+        let clip = match clip {
+            Some((cx, cy, cw, ch)) => [cx * scale, cy * scale, cw * scale, ch * scale],
+            None => [0.0; 4],
+        };
+        TextSpec {
+            at: (x * scale, y * scale),
+            text: text.into(),
+            font,
+            weight: None,
+            color,
+            clip,
+            baseline_from_top: true,
+        }
     }
 }
 
@@ -208,7 +279,18 @@ fn draw_text(f: &mut Frame<'_>, t: &TextSpec) {
     if t.text.is_empty() { return; }
     let bounds = f.bounds();
     let clip = clip_rect(t.clip, bounds);
-    f.text(t.font, t.at, &t.text, color(t.color), clip);
+    let font = match t.weight {
+        Some(w) => t.font.weight(FontWeight(w.clamp(100, 900) as u16)),
+        None => t.font,
+    };
+    // GoX 的 TextDraw.y 语义是文本顶部；CPUI frame.text 接收基线。
+    // 用 CPUI 自身对该字号的 ascent 做语义转换，保证整形/度量口径不引入偏差。
+    let at = if t.baseline_from_top {
+        (t.at.0, t.at.1 + f.metrics(font).ascent)
+    } else {
+        t.at
+    };
+    f.text(font, at, &t.text, color(t.color), clip);
 }
 
 /// 上传纹理的便捷构造（与 gx_gpu::TexUpload 对齐）。
@@ -313,6 +395,33 @@ mod tests {
         unpremultiply(&mut px);
         assert!(px[0] >= 250, "应还原为近纯红: {:?}", px);
         assert_eq!(px[3], 128);
+    }
+
+    #[test]
+    fn from_gx_top_maps_logical_to_physical() {
+        // 逻辑 (10,20) size 12 clip (1,2,30,40) dpr=2 → 物理 (20,40) size 24 clip (2,4,60,80)。
+        let s = TextSpec::from_gx_top(
+            10.0, 20.0, "Hi", 12.0, Some(700), false,
+            (10, 20, 30), 0.5, Some((1.0, 2.0, 30.0, 40.0)), 2.0,
+        );
+        assert_eq!(s.at, (20.0, 40.0));
+        assert_eq!(s.font.size, 24.0);
+        assert_eq!(s.font.kind, FontKind::Ui);
+        assert_eq!(s.clip, [2.0, 4.0, 60.0, 80.0]);
+        assert!((s.color[3] - 127.5).abs() <= 0.5);
+        assert!(s.baseline_from_top);
+        assert_eq!(s.weight, None, "weight 应在构造时应用到 font，不重复应用");
+        assert_eq!(s.font.weight, FontWeight(700));
+    }
+
+    #[test]
+    fn from_gx_top_no_clip_and_mono() {
+        let s = TextSpec::from_gx_top(
+            0.0, 0.0, "x", 14.0, None, true, (0, 0, 0), 1.0, None, 1.0,
+        );
+        assert_eq!(s.clip, [0.0; 4]);
+        assert_eq!(s.font.kind, FontKind::Mono);
+        assert_eq!(s.color[3], 255.0);
     }
 
     #[test]

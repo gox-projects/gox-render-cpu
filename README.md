@@ -11,17 +11,19 @@ GoX 的 **CPU 渲染桥接**（形态 A）：把 GoX 的帧数据模型 `gx_gpu:
 ## 架构
 
 ```
-GoX 场景树 → paint.rs 生成 GpuFrame（Quad/Tex + clip）
-                    │
-                    ▼
-        gox-render-cpu 桥接（本仓）
-        GpuFrame → cpui_render::Frame
-                    │
-                    ▼
-        cpui-render 0.1.4（CPU 光栅：rect/path/text/pixels）
-                    │
-                    ▼
-        Snapshot { pixels: 0xAARRGGBB, w, h }  → 离屏 probe / 截图
+GoX 场景树 → Renderer::prepare() → GpuFrame（Quad/Tex + clip）
+                                       │
+                    TextDraw ──来自同源 DisplayList ──┐
+                                       │             │
+                                       ▼             ▼
+        gox-render-cpu 桥接（本仓）：GpuFrame → cpui_render::Frame
+                                       │  + TextSpec（文本）
+                                       ▼
+        cpui-render (dev 分支) 原生 API：rect_clipped / fill_gradient /
+                                  stroke_rounded / pixels_scaled / text
+                                       │
+                                       ▼
+        Snapshot { pixels: 0xAARRGGBB, w, h }  → CPU 离屏 probe / 截图
 ```
 
 依赖方向：`gox-render-cpu → { gx_gpu(cpu feature), cpui-render(dev) }`。
@@ -32,11 +34,12 @@ GoX 场景树 → paint.rs 生成 GpuFrame（Quad/Tex + clip）
 
 | GoX `GpuFrame` | CPUI `Frame` |
 |----------------|--------------|
-| `Quad` 纯色 + radius | `rect_corners(rect, [r;4], color, clip)` |
-| `Quad` 渐变 | 桥接层光栅化线性渐变 → `pixels_scaled`（见下） |
-| `Quad` 描边环 (border>0) | `stroke_path(rounded_path, StrokeStyle::new(bw))` |
-| `Tex` (UV 窗口 + alpha) | UV 行切片 → `pixels_scaled` + `with_opacity` |
-| `clip` `[x,y,w,h]` | `frame.within(clip, ..)` |
+| `Quad` 纯色 + radius | `rect_clipped(rect, Corners::all(r), color, clip)` |
+| `Quad` 渐变 | `fill_gradient(rect, corners, Linear(angle), stops, clip)`（原生） |
+| `Quad` 描边环 (border>0) | `stroke_rounded(内缩 rect, corners, StrokeStyle::new(bw), color, clip)` |
+| `Tex` (UV 窗口 + alpha) | UV 行切片 → `pixels_scaled` + `with_opacity`；预乘源先反预乘 |
+| `TextDraw` (logical x/y/size) | `TextSpec::from_gx_top` → 物理坐标 + `frame.text(baseline)` |
+| `clip` `[x,y,w,h]` | CPUI `Rect`，`w<=0` 用帧边界兜底 |
 
 ### 表现一致性（验收门槛）
 
@@ -73,16 +76,37 @@ let snapshot = r.render(&f).expect("offscreen frame");
 ## 构建与测试
 
 ```bash
-cargo test                    # 10 项：8 单元 + 2 一致性（parity）
+cargo test                    # 12 项：10 单元 + 2 一致性（parity）
 cargo run --release --example demo   # 输出复合场景 0xAARRGGBB 像素
 cargo build --release
 ```
 
+## 接入层（GoX 后端）
+
+本仓只做桥接；接入在 `gox-backend`：
+
+- `gx_offscreen_render_scene_cpu` C ABI：与 wgpu 版同源的场景帧 → `Renderer::prepare()`
+  得 `GpuFrame`，末端的形状 + 文本交给本桥接渲染，输出 RGBA8888。
+- Go 侧 `CPUIProbeDriver`（`rust/go/cpui_driver.go`）：模仿 `GPUProbeDriver` 实现
+  `probe.AppDriver`，渲染走上述 C ABI，模式声明为 `cpu-raster`、后端名
+  `rust-cpui-offscreen`。`RenderCPU()`/`RenderGPU()` 可对同场景双渲染对照。
+- 文本坐标：`TextDraw.x/y/size` 是逻辑值，`from_gx_top` 乘 dpr 变物理；GoX 的
+  `TextDraw.y` 是顶部，绘制时按 CPUI 该字号的 `ascent` 下移到 `frame.text` 的基线。
+
+### 一致性验收（`rust/go/cpui_parity_test.go`）
+
+| 场景 | 结论 |
+|------|------|
+| 纯色图元 CPUI vs GPU | 内部区域 0 差异；最外 1px 边缘 GPU WGSL SDF 柔化 vs CPUI 硬边（固有差异） |
+| 文本 "CPUI 123" | 墨迹 bbox 完全一致 (1,7,84,20)；2.44% 像素差异来自 HarfRust vs glyphon 抗锯齿/度量 |
+| 桥接 vs CPUI 原生 API | `tests/parity.rs` 复合场景逐像素一致 |
+
 ## 已知边界
 
 - 描边环用 CPUI `stroke_rounded` 沿内缩 bw/2 中心线描 bw 宽近似 CSS 内侧描边（1px 级差异）。
-- 文本通过 `TextSpec` 列表接入（由调用方把 GX 的 FrameText 转成 TextSpec），用 CPUI 原生整形。
-- 本仓不提供 C ABI / `app.Backend` 实现；那是桥接之上的接入层职责。
+- 文本用 CPUI HarfRust/Skrifa，与 GPU 后端 glyphon/cosmic-text 字体度量不同：位置/包围盒
+  一致，但字形抗锯齿不做逐像素承诺（实测差异约 2.4%）。
+- `prepare()` 仍需 GPU adapter 构造 Renderer，故无 adapter 环境返回错误码 2（不静默回退）。
 
 ## 许可证
 
