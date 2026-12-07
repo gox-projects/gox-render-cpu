@@ -1,0 +1,23 @@
+[package]
+name = "gox-render-cpu"
+version = "0.1.0"
+edition = "2021"
+description = "GoX CPU render bridge: maps gx_gpu::GpuFrame to cpui-render's Frame (形态 A)"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = []
+
+[dependencies]
+# GoX 的帧数据模型（GpuFrame/Prim/Quad/Tex）。启用 cpu feature 使 capi 的 Backend
+# enum 非空（无 feature 时 match 不完备编译失败）；不启用 gpu，故不拉 wgpu。
+gx_gpu = { path = "../gox-backend/gpu", default-features = false, features = ["cpu"] }
+# CPUI 的纯渲染层（crates.io，形态 A：直接依赖，不 fork）。
+cpui-render = "0.1.4"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
