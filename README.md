@@ -92,6 +92,12 @@ cargo build --release
   `rust-cpui-offscreen`。`RenderCPU()`/`RenderGPU()` 可对同场景双渲染对照。
 - 文本坐标：`TextDraw.x/y/size` 是逻辑值，`from_gx_top` 乘 dpr 变物理；GoX 的
   `TextDraw.y` 是顶部，绘制时按 CPUI 该字号的 `ascent` 下移到 `frame.text` 的基线。
+- **完整后端 `CPUIBackend`（`rust/go/cpui_backend.go`）**：实现 `app.Backend` 及可选接口，
+  可 `app.Use(rustbackend.NewCPUIBackend())` 注入驱动真实窗口应用（后端名 `rust-cpui`）。
+  `NewWindow` 复用同一个 `*Window`（仅置 `cpuMode=true`），窗口/事件/输入/平台/诊断全部复用。
+  Rust 侧 `gx_window_new_cpui` 让 `RedrawRequested` 走 `prepare()` → `cpu_text_specs()` →
+  `CpuRenderer::render_with_text()` → softbuffer `present()`，像素不经 wgpu surface 直写窗口
+  （CPU 模式用 `OffscreenProvider` 构造 Renderer，跳过 surface 创建，无 GPU/Xvfb 下不崩溃）。
 
 ### 一致性验收（`rust/go/cpui_parity_test.go`）
 
@@ -106,7 +112,9 @@ cargo build --release
 - 描边环用 CPUI `stroke_rounded` 沿内缩 bw/2 中心线描 bw 宽近似 CSS 内侧描边（1px 级差异）。
 - 文本用 CPUI HarfRust/Skrifa，与 GPU 后端 glyphon/cosmic-text 字体度量不同：位置/包围盒
   一致，但字形抗锯齿不做逐像素承诺（实测差异约 2.4%）。
-- `prepare()` 仍需 GPU adapter 构造 Renderer，故无 adapter 环境返回错误码 2（不静默回退）。
+- `prepare()` 仍用 GPU adapter 构造 Renderer 做场景解析（离屏 probe 模式无 adapter 返回错误码 2）。
+  完整 CPUIBackend 的 CPU 模式跳过 wgpu surface 创建与 present（softbuffer 上屏），但仍构造
+  adapter/device 供 `prepare()` 解析；严格「零 GPU device」需把解析链从 Renderer 剥离，属可选优化。
 
 ## 许可证
 
