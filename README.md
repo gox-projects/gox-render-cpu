@@ -98,6 +98,10 @@ cargo build --release
   Rust 侧 `gx_window_new_cpui` 让 `RedrawRequested` 走 `prepare()` → `cpu_text_specs()` →
   `CpuRenderer::render_with_text()` → softbuffer `present()`，像素不经 wgpu surface 直写窗口
   （CPU 模式用 `OffscreenProvider` 构造 Renderer，跳过 surface 创建，无 GPU/Xvfb 下不崩溃）。
+  **默认休眠**：gox-backend 的 CPUI 代码统一 `cfg(feature="cpui")`（Rust）+ build tag
+  `gox_cpui`（Go），避免 CI 未检出本独立仓时默认构建失败；Go 侧经 `cpuWindowNew` 钩子
+  隔离建窗符号。启用：检出本仓到 gox-backend 同级 → 恢复 optional path 依赖 + `cpui`
+  feature → `cargo build --release --lib --features cpui` → `go -tags gox_cpui`。双模式均实测通过。
 
 ### 一致性验收（`rust/go/cpui_parity_test.go`）
 
